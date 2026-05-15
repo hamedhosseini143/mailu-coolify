@@ -98,28 +98,44 @@ HOSTNAMES: 'mail.example.com' # hostname سرور
 INITIAL_ADMIN_PW: 'CHANGE_ME_STRONG_PASSWORD'
 ```
 
+**مهم:** hostname سرویس `front` در labels هم باید با همین مقدار تطابق داشته باشد:
+
+```yaml
+labels:
+  - 'traefik.http.routers.mailu-http.rule=Host(`mail.example.com`)'
+  - 'traefik.tcp.routers.mailu-https.rule=HostSNI(`mail.example.com`)'
+```
+
 برای تولید `SECRET_KEY`:
 
 ```bash
 openssl rand -hex 16
 ```
 
-### ۴. نکته مهم Coolify و Traefik
+### ۴. نحوه کار Traefik و Mailu در Coolify
 
-Coolify از Traefik به عنوان reverse proxy استفاده می‌کند که پورت‌های ۸۰ و ۴۴۳ را اشغال می‌کند. دو راه‌حل:
+پورت‌های ۸۰ و ۴۴۳ **مستقیم bind نمی‌شوند** — Coolify's Traefik آن‌ها را مدیریت می‌کند:
 
-**گزینه الف (توصیه‌شده):** Traefik را برای این stack غیرفعال کنید:
+```
+اینترنت
+  │
+  ├── :80  → Traefik → front:80  (HTTP + ACME challenge برای Let's Encrypt)
+  │
+  ├── :443 → Traefik (TCP passthrough) → front:443  (HTTPS — Mailu خودش TLS دارد)
+  │
+  ├── :25/:465/:587  → مستقیم به front (SMTP)
+  └── :143/:993/:110/:995/:4190 → مستقیم به front (IMAP/POP3/Sieve)
+```
 
-- در Coolify → پروژه → تنظیمات → `Disable Traefik`
-
-**گزینه ب:** در `x-mailu-env`، مقدار `BIND_ADDRESS4` را از `0.0.0.0` به IP اختصاصی سرور تغییر دهید. در این صورت Traefik روی IP اصلی و Mailu روی IP دوم کار می‌کنند.
+سرویس `front` به شبکه `coolify` (شبکه Traefik) متصل است تا Traefik بتواند ترافیک را به آن برساند.
 
 ### ۵. دیپلوی در Coolify
 
 1. در Coolify یک پروژه جدید بسازید
-2. منبع را **Docker Compose** انتخاب کنید
-3. محتوای `docker-compose.yml` را وارد کنید (یا از Git repository)
-4. Deploy کنید
+2. منبع را **Docker Compose** و مخزن GitHub را انتخاب کنید
+3. Branch: `main`
+4. Docker Compose Location: `docker-compose.yml`
+5. Deploy کنید
 
 یا مستقیم روی سرور:
 

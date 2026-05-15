@@ -6,18 +6,21 @@
 #
 # COOLIFY NOTES:
 #   1. Deploy as a "Docker Compose" resource in Coolify.
-#   2. Coolify's built-in Traefik listens on ports 80 & 443.
-#      Mailu's front container also needs 80 & 443 (ACME/web UI).
-#      SOLUTION: In Coolify → Settings → disable Traefik for this
-#      project, OR bind Mailu front to a dedicated server IP.
-#   3. All mail ports (25, 465, 587, 143, 993, 110, 995) must be
-#      open in your firewall / VPS security group.
+#   2. Ports 80 & 443 are handled by Coolify's Traefik (via labels on front).
+#      Mail ports (25, 465, 587, 143, 993, 110, 995) are bound directly.
+#      ⚠️  Change "mail.example.com" in the front labels to your real hostname.
+#   3. All mail ports must be open in your firewall / VPS security group.
 #   4. Create data directories before first run:
 #      mkdir -p /mailu/{certs,data,dkim,mail,mailqueue,filter,redis,webmail,overrides/{nginx,dovecot,postfix,rspamd,roundcube}}
 #
 # HOW TO CUSTOMIZE:
 #   All variables are defined once in the x-mailu-env block below.
 #   Change values there — all services inherit them automatically.
+#
+# TRAEFIK ROUTING (Coolify):
+#   HTTP  (80)  → Traefik → front:80  (also used for Let's Encrypt ACME challenge)
+#   HTTPS (443) → Traefik TCP passthrough → front:443  (Mailu handles its own TLS)
+#   Mail ports  → direct host binding (Traefik does not touch these)
 # ============================================================
 
 # ── Shared environment variables (YAML anchor) ───────────
@@ -139,17 +142,27 @@ services:
 
   # ── Front (Nginx — TLS termination + proxy) ──────────────
   # Handles: HTTP(S) web UI, SMTP, IMAP, POP3, Sieve
+  # Ports 80 & 443 are routed through Coolify's Traefik (see labels below).
   front:
     image: ghcr.io/mailu/nginx:2024.06
     restart: always
     environment:
       <<: *mailu-env
-    # ⚠️  COOLIFY: If Traefik is active on this server you MUST
-    #    either (a) disable Traefik for this compose stack, or
-    #    (b) replace 0.0.0.0 below with the server's public IP.
+    # ⚠️  Change "mail.example.com" below to match HOSTNAMES in x-mailu-env
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=coolify"
+      # HTTP router — also serves Let's Encrypt ACME HTTP-01 challenge
+      - "traefik.http.routers.mailu-http.rule=Host(`mail.example.com`)"
+      - "traefik.http.routers.mailu-http.entrypoints=http"
+      - "traefik.http.services.mailu-http.loadbalancer.server.port=80"
+      # HTTPS: TCP passthrough — Mailu handles TLS/certs itself (letsencrypt)
+      - "traefik.tcp.routers.mailu-https.rule=HostSNI(`mail.example.com`)"
+      - "traefik.tcp.routers.mailu-https.entrypoints=https"
+      - "traefik.tcp.routers.mailu-https.tls.passthrough=true"
+      - "traefik.tcp.services.mailu-https.loadbalancer.server.port=443"
     ports:
-      - "0.0.0.0:80:80" # HTTP / ACME challenge
-      - "0.0.0.0:443:443" # HTTPS
+      # Ports 80 & 443 are NOT bound directly — Traefik routes them (see labels)
       - "0.0.0.0:25:25" # SMTP (inbound MX)
       - "0.0.0.0:465:465" # SMTPS
       - "0.0.0.0:587:587" # Submission (STARTTLS)
@@ -162,6 +175,7 @@ services:
       - "/mailu/certs:/certs"
       - "/mailu/overrides/nginx:/overrides:ro"
     networks:
+      - coolify # Required: Traefik network (for HTTP/HTTPS routing)
       - mailu-default
       - mailu-webmail
     logging:
@@ -315,6 +329,9 @@ services:
   #     start_period: 60s
 
 networks:
+  # Coolify's Traefik network — front must be on this network for HTTP/HTTPS routing
+  coolify:
+    external: true
   mailu-default:
     driver: bridge
     ipam:
