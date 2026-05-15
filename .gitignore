@@ -1,0 +1,22 @@
+# ── Mailu data directories ───────────────────────────────
+/mailu/
+
+# ── Environment / secrets ────────────────────────────────
+mailu.env
+*.env
+.env
+.env.*
+
+# ── TLS certificates ─────────────────────────────────────
+*.pem
+*.key
+*.crt
+certs/
+
+# ── OS / editor ──────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

@@ -1,0 +1,330 @@
+# ============================================================
+# Mailu Mail Server — Docker Compose for Coolify deployment
+# Version: 2024.06
+# Docs: https://mailu.io/2024.06/compose/setup.html
+# ============================================================
+#
+# COOLIFY NOTES:
+#   1. Deploy as a "Docker Compose" resource in Coolify.
+#   2. Coolify's built-in Traefik listens on ports 80 & 443.
+#      Mailu's front container also needs 80 & 443 (ACME/web UI).
+#      SOLUTION: In Coolify → Settings → disable Traefik for this
+#      project, OR bind Mailu front to a dedicated server IP.
+#   3. All mail ports (25, 465, 587, 143, 993, 110, 995) must be
+#      open in your firewall / VPS security group.
+#   4. Create data directories before first run:
+#      mkdir -p /mailu/{certs,data,dkim,mail,mailqueue,filter,redis,webmail,overrides/{nginx,dovecot,postfix,rspamd,roundcube}}
+#
+# HOW TO CUSTOMIZE:
+#   All variables are defined once in the x-mailu-env block below.
+#   Change values there — all services inherit them automatically.
+# ============================================================
+
+# ── Shared environment variables (YAML anchor) ───────────
+# Edit values here. All services that use <<: *mailu-env
+# will inherit these automatically.
+x-mailu-env: &mailu-env
+  # ── Common ───────────────────────────────────────────────
+  # ⚠️  REQUIRED: generate with:  openssl rand -hex 16
+  SECRET_KEY: "CHANGE_ME_16_BYTES_HEX"
+
+  # Must match networks.mailu-default.ipam.config.subnet below
+  SUBNET: "192.168.203.0/24"
+
+  # Primary mail domain
+  DOMAIN: "example.com"
+
+  # Public hostname(s) for this server (comma-separated, first = primary)
+  HOSTNAMES: "mail.example.com"
+
+  # Local part of the postmaster address → postmaster@example.com
+  POSTMASTER: "postmaster"
+
+  # TLS mode: letsencrypt | cert | notls
+  #   letsencrypt → auto ACME (recommended)
+  #   cert        → manual certs in /mailu/certs/
+  #   notls       → testing only, never use in production
+  TLS_FLAVOR: "letsencrypt"
+
+  # Bind address for the front container (use 0.0.0.0 for all interfaces)
+  BIND_ADDRESS4: "0.0.0.0"
+
+  # Rate limiting
+  AUTH_RATELIMIT_IP: "5/hour"
+  AUTH_RATELIMIT_USER: "50/day"
+
+  # Opt out of anonymous usage statistics
+  DISABLE_STATISTICS: "True"
+
+  # ── Optional features ─────────────────────────────────────
+  # Expose admin UI at /admin
+  ADMIN: "true"
+
+  # Webmail: roundcube | snappymail | none
+  WEBMAIL: "roundcube"
+
+  # REST API: true | false
+  API: "false"
+  # ⚠️  Set a strong token if API=true (min 3 chars)
+  # API_TOKEN: "CHANGE_ME"
+
+  # WebDAV (contacts/calendar): radicale | none
+  WEBDAV: "none"
+
+  # Antivirus: clamav | none  (clamav needs ≥1 GB extra RAM)
+  ANTIVIRUS: "none"
+
+  # Oletools macro scanning: true | false
+  SCAN_MACROS: "true"
+
+  # ── Mail settings ─────────────────────────────────────────
+  # Max message size in bytes (50 MB default)
+  MESSAGE_SIZE_LIMIT: "50000000"
+
+  # Per-user send rate limit
+  MESSAGE_RATELIMIT: "200/day"
+
+  # CIDRs that may relay without auth — leave empty unless you know what you're doing!
+  RELAYNETS: ""
+
+  # Optional SMTP smarthost, e.g. [smtp.sendgrid.net]:587
+  RELAYHOST: ""
+
+  # Recipient delimiter character(s)
+  RECIPIENT_DELIMITER: "+"
+
+  # Fetchmail (fetching mail from external accounts)
+  FETCHMAIL_ENABLED: "False"
+  FETCHMAIL_DELAY: "600"
+
+  # ── Web settings ──────────────────────────────────────────
+  WEB_ADMIN: "/admin"
+  WEB_WEBMAIL: "/webmail"
+  WEBROOT_REDIRECT: "/webmail"
+  SITENAME: "Mailu Mail"
+  WEBSITE: "https://mail.example.com"
+
+  # ── Initial admin account (auto-created on first start) ───
+  # ⚠️  Change these before first deploy!
+  INITIAL_ADMIN_ACCOUNT: "admin"
+  INITIAL_ADMIN_DOMAIN: "example.com"
+  INITIAL_ADMIN_PW: "CHANGE_ME_STRONG_PASSWORD"
+  # ifmissing = create only if not exists (safe for restarts)
+  INITIAL_ADMIN_MODE: "ifmissing"
+
+  # ── Advanced / proxy ──────────────────────────────────────
+  # Uncomment if Mailu is behind another reverse proxy (e.g. Coolify Traefik)
+  # REAL_IP_HEADER: "X-Forwarded-For"
+  # REAL_IP_FROM: "172.16.0.0/12"
+
+  TZ: "UTC"
+  SESSION_COOKIE_SECURE: "True"
+  SESSION_TIMEOUT: "3600"
+  PERMANENT_SESSION_LIFETIME: "108000"
+  LOG_LEVEL: "WARNING"
+
+# ============================================================
+# Services
+# ============================================================
+
+services:
+  # ── Redis (session / cache) ──────────────────────────────
+  redis:
+    image: redis:alpine
+    restart: always
+    volumes:
+      - "/mailu/redis:/data"
+    networks:
+      - mailu-default
+
+  # ── Front (Nginx — TLS termination + proxy) ──────────────
+  # Handles: HTTP(S) web UI, SMTP, IMAP, POP3, Sieve
+  front:
+    image: ghcr.io/mailu/nginx:2024.06
+    restart: always
+    environment:
+      <<: *mailu-env
+    # ⚠️  COOLIFY: If Traefik is active on this server you MUST
+    #    either (a) disable Traefik for this compose stack, or
+    #    (b) replace 0.0.0.0 below with the server's public IP.
+    ports:
+      - "0.0.0.0:80:80" # HTTP / ACME challenge
+      - "0.0.0.0:443:443" # HTTPS
+      - "0.0.0.0:25:25" # SMTP (inbound MX)
+      - "0.0.0.0:465:465" # SMTPS
+      - "0.0.0.0:587:587" # Submission (STARTTLS)
+      - "0.0.0.0:110:110" # POP3
+      - "0.0.0.0:995:995" # POP3S
+      - "0.0.0.0:143:143" # IMAP
+      - "0.0.0.0:993:993" # IMAPS
+      - "0.0.0.0:4190:4190" # Sieve
+    volumes:
+      - "/mailu/certs:/certs"
+      - "/mailu/overrides/nginx:/overrides:ro"
+    networks:
+      - mailu-default
+      - mailu-webmail
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Admin interface ──────────────────────────────────────
+  admin:
+    image: ghcr.io/mailu/admin:2024.06
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - "/mailu/data:/data"
+      - "/mailu/dkim:/dkim"
+    depends_on:
+      - redis
+    networks:
+      - mailu-default
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── IMAP (Dovecot) ───────────────────────────────────────
+  imap:
+    image: ghcr.io/mailu/dovecot:2024.06
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - "/mailu/mail:/mail"
+      - "/mailu/overrides/dovecot:/overrides:ro"
+    depends_on:
+      - front
+    networks:
+      - mailu-default
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── SMTP (Postfix) ───────────────────────────────────────
+  smtp:
+    image: ghcr.io/mailu/postfix:2024.06
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - "/mailu/mailqueue:/queue"
+      - "/mailu/overrides/postfix:/overrides:ro"
+    depends_on:
+      - front
+    networks:
+      - mailu-default
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Antispam (Rspamd) ────────────────────────────────────
+  antispam:
+    image: ghcr.io/mailu/rspamd:2024.06
+    hostname: antispam
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - "/mailu/filter:/var/lib/rspamd"
+      - "/mailu/overrides/rspamd:/overrides:ro"
+    depends_on:
+      - front
+      - redis
+    networks:
+      - mailu-default
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Oletools (macro scanning) ────────────────────────────
+  oletools:
+    image: ghcr.io/mailu/oletools:2024.06
+    hostname: oletools
+    restart: always
+    networks:
+      - mailu-oletools
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Webmail (Roundcube) ──────────────────────────────────
+  # Remove this block if WEBMAIL is set to "none" in x-mailu-env above.
+  webmail:
+    image: ghcr.io/mailu/webmail:2024.06
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - "/mailu/webmail:/data"
+      - "/mailu/overrides/roundcube:/overrides:ro"
+    depends_on:
+      - front
+    networks:
+      - mailu-default
+      - mailu-webmail
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Fetchmail (optional) ─────────────────────────────────
+  # Uncomment to enable fetching mail from external accounts.
+  # fetchmail:
+  #   image: ghcr.io/mailu/fetchmail:2024.06
+  #   restart: always
+  #   environment:
+  #     <<: *mailu-env
+  #   volumes:
+  #     - "/mailu/data/fetchmail:/data"
+  #   depends_on:
+  #     - admin
+  #     - smtp
+  #     - imap
+  #   networks:
+  #     - mailu-default
+
+  # ── Antivirus / ClamAV (optional, needs ≥1 GB RAM) ──────
+  # Uncomment and set ANTIVIRUS: "clamav" in x-mailu-env above.
+  # antivirus:
+  #   image: clamav/clamav-debian:1.4
+  #   restart: always
+  #   networks:
+  #     - mailu-clamav
+  #   volumes:
+  #     - "/mailu/clamav:/var/lib/clamav"
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "kill -0 `cat /tmp/clamd.pid`"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 3
+  #     start_period: 60s
+
+networks:
+  mailu-default:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: "192.168.203.0/24" # Must match SUBNET in x-mailu-env above
+  mailu-webmail:
+    driver: bridge
+  mailu-oletools:
+    driver: bridge
+    internal: true
+  # mailu-clamav:          # Uncomment if antivirus is enabled
+  #   driver: bridge
